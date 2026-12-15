@@ -1,0 +1,198 @@
+name: Build patched APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '21' }
+      - uses: subosito/flutter-action@v2
+        with: { flutter-version: '3.41.9' }
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Remove proprietary deps
+        run: sh support/scripts/remove_proprietary_dependencies.sh
+      - name: Add in-app picker page
+        run: |
+          cat > app/lib/pages/in_app_picker_page.dart <<'DART_EOF'
+          import 'dart:io';
+
+          import 'package:flutter/material.dart';
+          import 'package:path/path.dart' as p;
+          import 'package:permission_handler/permission_handler.dart';
+
+          /// Built-in file/folder browser (plain dart:io, no system document picker).
+          /// Returns selected absolute paths, or null if cancelled.
+          Future<List<String>?> pickWithInAppBrowser(BuildContext context, {required bool folder}) async {
+            var status = await Permission.manageExternalStorage.status;
+            if (!status.isGranted) {
+              status = await Permission.manageExternalStorage.request(); // opens "All files access" settings
+            }
+            if (!status.isGranted && !(await Permission.storage.request()).isGranted) return null;
+            if (!context.mounted) return null;
+            return Navigator.of(context).push<List<String>>(
+              MaterialPageRoute(builder: (_) => InAppPickerPage(folder: folder)),
+            );
+          }
+
+          class InAppPickerPage extends StatefulWidget {
+            final bool folder;
+            const InAppPickerPage({required this.folder, super.key});
+
+            @override
+            State<InAppPickerPage> createState() => _InAppPickerPageState();
+          }
+
+          class _InAppPickerPageState extends State<InAppPickerPage> {
+            static const _root = '/storage/emulated/0';
+            Directory _dir = Directory(_root);
+            List<FileSystemEntity> _items = [];
+            final Set<String> _selected = {};
+            bool _showHidden = false;
+
+            @override
+            void initState() {
+              super.initState();
+              _load(_dir);
+            }
+
+            void _load(Directory d) {
+              try {
+                final list = d.listSync().where((e) => _showHidden || !p.basename(e.path).startsWith('.')).toList()
+                  ..sort((a, b) {
+                    final ad = a is Directory, bd = b is Directory;
+                    if (ad != bd) return ad ? -1 : 1;
+                    return p.basename(a.path).toLowerCase().compareTo(p.basename(b.path).toLowerCase());
+                  });
+                setState(() {
+                  _dir = d;
+                  _items = list;
+                });
+              } catch (_) {
+                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cannot open folder')));
+              }
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return PopScope(
+                canPop: _dir.path == _root || _dir.parent.path == _dir.path,
+                onPopInvokedWithResult: (didPop, _) {
+                  if (!didPop) _load(_dir.parent);
+                },
+                child: Scaffold(
+                  appBar: AppBar(
+                    title: Text(p.basename(_dir.path).isEmpty ? '/' : p.basename(_dir.path)),
+                    actions: [
+                      IconButton(
+                        icon: Icon(_showHidden ? Icons.visibility : Icons.visibility_off),
+                        onPressed: () {
+                          _showHidden = !_showHidden;
+                          _load(_dir);
+                        },
+                      ),
+                    ],
+                  ),
+                  body: ListView.builder(
+                    itemCount: _items.length + 1,
+                    itemBuilder: (_, i) {
+                      if (i == 0) {
+                        return ListTile(
+                          leading: const Icon(Icons.arrow_upward),
+                          title: Text(_dir.path, style: Theme.of(context).textTheme.bodySmall),
+                          onTap: _dir.parent.path == _dir.path ? null : () => _load(_dir.parent),
+                        );
+                      }
+                      final e = _items[i - 1];
+                      final isDir = e is Directory;
+                      if (isDir) {
+                        return ListTile(
+                          leading: const Icon(Icons.folder),
+                          title: Text(p.basename(e.path)),
+                          onTap: () => _load(e),
+                        );
+                      }
+                      if (widget.folder) {
+                        return ListTile(
+                          enabled: false,
+                          leading: const Icon(Icons.description),
+                          title: Text(p.basename(e.path)),
+                        );
+                      }
+                      return CheckboxListTile(
+                        secondary: const Icon(Icons.description),
+                        title: Text(p.basename(e.path)),
+                        value: _selected.contains(e.path),
+                        onChanged: (v) => setState(() => v == true ? _selected.add(e.path) : _selected.remove(e.path)),
+                      );
+                    },
+                  ),
+                  floatingActionButton: widget.folder
+                      ? FloatingActionButton.extended(
+                          icon: const Icon(Icons.check),
+                          label: const Text('Select this folder'),
+                          onPressed: () => Navigator.of(context).pop([_dir.path]),
+                        )
+                      : _selected.isEmpty
+                          ? null
+                          : FloatingActionButton.extended(
+                              icon: const Icon(Icons.check),
+                              label: Text('Add ${_selected.length}'),
+                              onPressed: () => Navigator.of(context).pop(_selected.toList()),
+                            ),
+                ),
+              );
+            }
+          }
+          DART_EOF
+      - name: Hook picker + permission
+        run: |
+          python3 - <<'PY'
+          f='app/lib/util/native/file_picker.dart'
+          s=open(f).read()
+          s=s.replace("import 'package:localsend_app/pages/apk_picker_page.dart';","import 'package:localsend_app/pages/apk_picker_page.dart';\nimport 'package:localsend_app/pages/in_app_picker_page.dart';",1)
+          a="Future<void> _pickFiles(BuildContext context, Ref ref) async {\n"
+          s=s.replace(a,a+"""  if (defaultTargetPlatform == TargetPlatform.android) {
+              final paths = await pickWithInAppBrowser(context, folder: false);
+              if (paths != null && paths.isNotEmpty) {
+                await ref.redux(selectedSendingFilesProvider).dispatchAsync(
+                      AddFilesAction(files: paths.map(XFile.new).toList(), converter: CrossFileConverters.convertXFile),
+                    );
+              }
+              return;
+            }
+          """,1)
+          b="Future<void> _pickFolder(BuildContext context, Ref ref) async {\n"
+          s=s.replace(b,b+"""  if (defaultTargetPlatform == TargetPlatform.android) {
+              final paths = await pickWithInAppBrowser(context, folder: true);
+              if (paths != null && paths.isNotEmpty) {
+                await ref.redux(selectedSendingFilesProvider).dispatchAsync(AddDirectoryAction(paths.first));
+              }
+              return;
+            }
+          """,1)
+          open(f,'w').write(s)
+          m='app/android/app/src/main/AndroidManifest.xml'
+          s=open(m).read()
+          x='<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />'
+          s=s.replace(x,'<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />\n    '+x,1)
+          open(m,'w').write(s)
+          PY
+          grep -c pickWithInAppBrowser app/lib/util/native/file_picker.dart
+          grep -c MANAGE_EXTERNAL app/android/app/src/main/AndroidManifest.xml
+      - name: Throwaway signing key
+        working-directory: app/android
+        run: |
+          keytool -genkey -keystore ci.jks -alias ci -keyalg RSA -keysize 2048 -validity 10000 -storepass cipass123 -keypass cipass123 -dname "CN=ci"
+          printf 'storePassword=cipass123\nkeyPassword=cipass123\nkeyAlias=ci\nstoreFile=%s/app/android/ci.jks\n' "$GITHUB_WORKSPACE" > key.properties
+      - working-directory: app
+        run: flutter pub get && flutter build apk --release --split-per-abi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: localsend-apk
+          path: |
+            app/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+            app/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk

@@ -22,6 +22,7 @@ jobs:
 
           import 'package:flutter/material.dart';
           import 'package:path/path.dart' as p;
+          import 'package:path_provider/path_provider.dart';
           import 'package:permission_handler/permission_handler.dart';
 
           /// Built-in file/folder browser (plain dart:io, no system document picker).
@@ -52,11 +53,30 @@ jobs:
             List<FileSystemEntity> _items = [];
             final Set<String> _selected = {};
             bool _showHidden = false;
+            List<String> _roots = [_root];
 
             @override
             void initState() {
               super.initState();
               _load(_dir);
+              _loadRoots();
+            }
+
+            /// Finds internal storage plus SD cards / USB drives (e.g. /storage/5D59-7000).
+            Future<void> _loadRoots() async {
+              final roots = <String>{_root};
+              try {
+                for (final d in await getExternalStorageDirectories() ?? <Directory>[]) {
+                  final i = d.path.indexOf('/Android/');
+                  if (i > 0) roots.add(d.path.substring(0, i));
+                }
+              } catch (_) {}
+              try {
+                for (final e in Directory('/storage').listSync()) {
+                  if (RegExp(r'^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$').hasMatch(p.basename(e.path))) roots.add(e.path);
+                }
+              } catch (_) {}
+              if (mounted) setState(() => _roots = roots.toList());
             }
 
             void _load(Directory d) {
@@ -79,7 +99,7 @@ jobs:
             @override
             Widget build(BuildContext context) {
               return PopScope(
-                canPop: _dir.path == _root || _dir.parent.path == _dir.path,
+                canPop: _roots.contains(_dir.path) || _dir.parent.path == _dir.path,
                 onPopInvokedWithResult: (didPop, _) {
                   if (!didPop) _load(_dir.parent);
                 },
@@ -87,6 +107,14 @@ jobs:
                   appBar: AppBar(
                     title: Text(p.basename(_dir.path).isEmpty ? '/' : p.basename(_dir.path)),
                     actions: [
+                      PopupMenuButton<String>(
+                        icon: const Icon(Icons.sd_storage),
+                        tooltip: 'Storage',
+                        onSelected: (r) => _load(Directory(r)),
+                        itemBuilder: (_) => [
+                          for (final r in _roots) PopupMenuItem(value: r, child: Text(r == _root ? 'Internal storage' : r)),
+                        ],
+                      ),
                       IconButton(
                         icon: Icon(_showHidden ? Icons.visibility : Icons.visibility_off),
                         onPressed: () {
@@ -103,7 +131,7 @@ jobs:
                         return ListTile(
                           leading: const Icon(Icons.arrow_upward),
                           title: Text(_dir.path, style: Theme.of(context).textTheme.bodySmall),
-                          onTap: _dir.parent.path == _dir.path ? null : () => _load(_dir.parent),
+                          onTap: (_roots.contains(_dir.path) || _dir.parent.path == _dir.path) ? null : () => _load(_dir.parent),
                         );
                       }
                       final e = _items[i - 1];
@@ -183,6 +211,21 @@ jobs:
           PY
           grep -c pickWithInAppBrowser app/lib/util/native/file_picker.dart
           grep -c MANAGE_EXTERNAL app/android/app/src/main/AndroidManifest.xml
+      - name: Hook Save-to-folder setting
+        run: |
+          python3 - <<'PY'
+          f='app/lib/util/native/pick_directory_path.dart'
+          s=open(f).read()
+          s=s.replace("import 'package:flutter/foundation.dart';","import 'package:flutter/foundation.dart';\nimport 'package:localsend_app/pages/in_app_picker_page.dart';\nimport 'package:routerino/routerino.dart';",1)
+          a="Future<String?> pickDirectoryPath() async {\n"
+          s=s.replace(a,a+"""  if (defaultTargetPlatform == TargetPlatform.android) {
+              final paths = await pickWithInAppBrowser(Routerino.context, folder: true);
+              return (paths == null || paths.isEmpty) ? null : paths.first;
+            }
+          """,1)
+          open(f,'w').write(s)
+          PY
+          grep -c pickWithInAppBrowser app/lib/util/native/pick_directory_path.dart
       - name: Throwaway signing key
         working-directory: app/android
         run: |

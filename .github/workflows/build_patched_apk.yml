@@ -22,7 +22,9 @@ jobs:
 
           import 'package:flutter/material.dart';
           import 'package:localsend_app/util/native/channel/android_channel.dart' as android_channel;
+          import 'package:localsend_app/provider/device_info_provider.dart';
           import 'package:path/path.dart' as p;
+          import 'package:refena_flutter/refena_flutter.dart';
           import 'package:path_provider/path_provider.dart';
           import 'package:permission_handler/permission_handler.dart';
 
@@ -175,7 +177,15 @@ jobs:
                       ? FloatingActionButton.extended(
                           icon: const Icon(Icons.check),
                           label: const Text('Select this folder'),
-                          onPressed: () => Navigator.of(context).pop([_dir.path]),
+                          onPressed: () async {
+                            final sdk = RefenaScope.defaultRef.read(deviceRawInfoProvider).androidSdkInt ?? 99;
+                            if (sdk < 29 && !_dir.path.startsWith(_root)) {
+                              try {
+                                await android_channel.pickDirectoryPathAndroid();
+                              } catch (_) {}
+                            }
+                            if (context.mounted) Navigator.of(context).pop([_dir.path]);
+                          },
                         )
                       : _selected.isEmpty
                           ? null
@@ -281,6 +291,36 @@ jobs:
           open(f,'w').write(s.replace(a,r,1))
           PY
           grep -c createAccessIntent app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt
+      - name: USB write via root grant
+        run: |
+          python3 - <<'PY'
+          f='packages/localsend_isolates/lib/src/task/server/file_saver.dart'
+          s=open(f).read()
+          o1="        parentUri = 'content://com.android.externalstorage.documents/tree/${sdCardPath.sdCardId}:$uriString';\n"
+          assert o1 in s
+          n1=("        legacyUri = 'content://com.android.externalstorage.documents/tree/${sdCardPath.sdCardId}:$uriString';\n"
+              "        parentUri = 'content://com.android.externalstorage.documents/tree/${sdCardPath.sdCardId}%3A/document/${sdCardPath.sdCardId}%3A$uriString';\n")
+          s=s.replace(o1,n1,1)
+          o2="    String? parentUri;\n"
+          assert o2 in s
+          s=s.replace(o2,o2+"    String? legacyUri;\n",1)
+          o3='''      final createdFile = await android_channel.createFileAndroid(
+                  parentUri: parentUri,
+                  fileName: finalName,
+                );
+          '''
+          assert o3 in s
+          n3='''      final legacy = legacyUri;
+                final createdFile = await android_channel
+                    .createFileAndroid(parentUri: parentUri, fileName: finalName)
+                    .catchError((Object e) {
+                  if (legacy == null) throw e;
+                  return android_channel.createFileAndroid(parentUri: legacy, fileName: finalName);
+                });
+          '''
+          open(f,'w').write(s.replace(o3,n3,1))
+          PY
+          grep -c legacyUri packages/localsend_isolates/lib/src/task/server/file_saver.dart
       - name: Throwaway signing key
         working-directory: app/android
         run: |

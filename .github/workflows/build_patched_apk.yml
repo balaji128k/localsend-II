@@ -9,9 +9,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
-        with: { distribution: temurin, java-version: '21' }
+        with: { distribution: temurin, java-version: '21', cache: gradle }
       - uses: subosito/flutter-action@v2
-        with: { flutter-version: '3.41.9' }
+        with: { flutter-version: '3.41.9', cache: true }
       - uses: dtolnay/rust-toolchain@stable
       - name: Remove proprietary deps
         run: sh support/scripts/remove_proprietary_dependencies.sh
@@ -21,6 +21,7 @@ jobs:
           import 'dart:io';
 
           import 'package:flutter/material.dart';
+          import 'package:localsend_app/util/native/channel/android_channel.dart' as android_channel;
           import 'package:path/path.dart' as p;
           import 'package:path_provider/path_provider.dart';
           import 'package:permission_handler/permission_handler.dart';
@@ -107,6 +108,18 @@ jobs:
                   appBar: AppBar(
                     title: Text(p.basename(_dir.path).isEmpty ? '/' : p.basename(_dir.path)),
                     actions: [
+                      if (_roots.length > 1)
+                        IconButton(
+                          icon: const Icon(Icons.lock_open),
+                          tooltip: 'Grant USB/SD write access',
+                          onPressed: () async {
+                            try {
+                              await android_channel.pickDirectoryPathAndroid();
+                            } catch (e) {
+                              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+                            }
+                          },
+                        ),
                       PopupMenuButton<String>(
                         icon: const Icon(Icons.sd_storage),
                         tooltip: 'Storage',
@@ -183,7 +196,7 @@ jobs:
           s=open(f).read()
           s=s.replace("import 'package:localsend_app/pages/apk_picker_page.dart';","import 'package:localsend_app/pages/apk_picker_page.dart';\nimport 'package:localsend_app/pages/in_app_picker_page.dart';",1)
           a="Future<void> _pickFiles(BuildContext context, Ref ref) async {\n"
-          s=s.replace(a,a+"""  if (defaultTargetPlatform == TargetPlatform.android) {
+          s=s.replace(a,a+"""  if (defaultTargetPlatform == TargetPlatform.android && !await android_channel.hasDocumentPickerAndroid()) {
               final paths = await pickWithInAppBrowser(context, folder: false);
               if (paths != null && paths.isNotEmpty) {
                 await ref.redux(selectedSendingFilesProvider).dispatchAsync(
@@ -194,7 +207,7 @@ jobs:
             }
           """,1)
           b="Future<void> _pickFolder(BuildContext context, Ref ref) async {\n"
-          s=s.replace(b,b+"""  if (defaultTargetPlatform == TargetPlatform.android) {
+          s=s.replace(b,b+"""  if (defaultTargetPlatform == TargetPlatform.android && !await android_channel.hasDocumentPickerAndroid()) {
               final paths = await pickWithInAppBrowser(context, folder: true);
               if (paths != null && paths.isNotEmpty) {
                 await ref.redux(selectedSendingFilesProvider).dispatchAsync(AddDirectoryAction(paths.first));
@@ -218,7 +231,7 @@ jobs:
           s=open(f).read()
           s=s.replace("import 'package:flutter/foundation.dart';","import 'package:flutter/foundation.dart';\nimport 'package:localsend_app/pages/in_app_picker_page.dart';\nimport 'package:routerino/routerino.dart';",1)
           a="Future<String?> pickDirectoryPath() async {\n"
-          s=s.replace(a,a+"""  if (defaultTargetPlatform == TargetPlatform.android) {
+          s=s.replace(a,a+"""  if (defaultTargetPlatform == TargetPlatform.android && !await android_channel.hasDocumentPickerAndroid()) {
               final paths = await pickWithInAppBrowser(Routerino.context, folder: true);
               return (paths == null || paths.isEmpty) ? null : paths.first;
             }
@@ -226,6 +239,48 @@ jobs:
           open(f,'w').write(s)
           PY
           grep -c pickWithInAppBrowser app/lib/util/native/pick_directory_path.dart
+      - name: Use system picker when available
+        run: |
+          python3 - <<'PY'
+          f='app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt'
+          s=open(f).read()
+          a='                "pickFiles" -> {\n'
+          assert a in s
+          n=('                "hasDocumentPicker" -> {\n'
+             '                    val tree = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).resolveActivity(packageManager) != null\n'
+             '                    val doc = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").resolveActivity(packageManager) != null\n'
+             '                    result.success(tree && doc)\n'
+             '                }\n\n')
+          open(f,'w').write(s.replace(a,n+a,1))
+          m='app/android/app/src/main/AndroidManifest.xml'
+          s=open(m).read()
+          q='<intent><action android:name="android.intent.action.OPEN_DOCUMENT_TREE"/></intent>\n        <intent><action android:name="android.intent.action.OPEN_DOCUMENT"/><data android:mimeType="*/*"/></intent>\n    '
+          if '<queries>' in s:
+              s=s.replace('<queries>','<queries>\n        '+q,1)
+          else:
+              s=s.replace('<application','<queries>\n        '+q+'</queries>\n    <application',1)
+          open(m,'w').write(s)
+          c='app/lib/util/native/channel/android_channel.dart'
+          open(c,'a').write("\nFuture<bool> hasDocumentPickerAndroid() async {\n  try {\n    return await _methodChannel.invokeMethod<bool>('hasDocumentPicker') ?? true;\n  } catch (_) {\n    return true;\n  }\n}\n")
+          PY
+          grep -c hasDocumentPicker app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt app/lib/util/native/channel/android_channel.dart
+          grep -c "OPEN_DOCUMENT_TREE" app/android/app/src/main/AndroidManifest.xml
+      - name: Android 9 USB grant (Directory access)
+        run: |
+          python3 - <<'PY'
+          f='app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt'
+          s=open(f).read()
+          a="        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)\n"
+          assert a in s
+          r=("        var intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)\n"
+             "        if (onlyPath && android.os.Build.VERSION.SDK_INT in 24..28) {\n"
+             "            val sm = getSystemService(android.content.Context.STORAGE_SERVICE) as android.os.storage.StorageManager\n"
+             "            val vol = sm.storageVolumes.firstOrNull { it.isRemovable }\n"
+             "            if (vol != null) intent = vol.createAccessIntent(null) ?: intent\n"
+             "        }\n")
+          open(f,'w').write(s.replace(a,r,1))
+          PY
+          grep -c createAccessIntent app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt
       - name: Throwaway signing key
         working-directory: app/android
         run: |

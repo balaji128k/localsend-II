@@ -56,6 +56,20 @@ jobs:
             List<FileSystemEntity> _items = [];
             final Set<String> _selected = {};
             bool _showHidden = false;
+            final Set<String> _asked = {};
+
+            /// Android 9 and below: ask for write access to a USB drive / SD card once, when it is opened.
+            Future<void> _maybeAskGrant(String path) async {
+              final sdk = RefenaScope.defaultRef.read(deviceRawInfoProvider).androidSdkInt ?? 99;
+              if (sdk >= 29) return;
+              final root = _roots.firstWhere((r) => r != _root && path.startsWith(r), orElse: () => '');
+              if (root.isEmpty || !_asked.add(root)) return;
+              try {
+                if (!await android_channel.hasWriteGrantAndroid(p.basename(root))) {
+                  await android_channel.pickDirectoryPathAndroid();
+                }
+              } catch (_) {}
+            }
             List<String> _roots = [_root];
 
             @override
@@ -94,6 +108,7 @@ jobs:
                   _dir = d;
                   _items = list;
                 });
+                if (widget.folder) _maybeAskGrant(d.path);
               } catch (_) {
                 ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cannot open folder')));
               }
@@ -110,18 +125,6 @@ jobs:
                   appBar: AppBar(
                     title: Text(p.basename(_dir.path).isEmpty ? '/' : p.basename(_dir.path)),
                     actions: [
-                      if (_roots.length > 1)
-                        IconButton(
-                          icon: const Icon(Icons.lock_open),
-                          tooltip: 'Grant USB/SD write access',
-                          onPressed: () async {
-                            try {
-                              await android_channel.pickDirectoryPathAndroid();
-                            } catch (e) {
-                              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
-                            }
-                          },
-                        ),
                       PopupMenuButton<String>(
                         icon: const Icon(Icons.sd_storage),
                         tooltip: 'Storage',
@@ -177,15 +180,7 @@ jobs:
                       ? FloatingActionButton.extended(
                           icon: const Icon(Icons.check),
                           label: const Text('Select this folder'),
-                          onPressed: () async {
-                            final sdk = RefenaScope.defaultRef.read(deviceRawInfoProvider).androidSdkInt ?? 99;
-                            if (sdk < 29 && !_dir.path.startsWith(_root)) {
-                              try {
-                                await android_channel.pickDirectoryPathAndroid();
-                              } catch (_) {}
-                            }
-                            if (context.mounted) Navigator.of(context).pop([_dir.path]);
-                          },
+                          onPressed: () => Navigator.of(context).pop([_dir.path]),
                         )
                       : _selected.isEmpty
                           ? null
@@ -321,6 +316,73 @@ jobs:
           open(f,'w').write(s.replace(o3,n3,1))
           PY
           grep -c legacyUri packages/localsend_isolates/lib/src/task/server/file_saver.dart
+      - name: Write-grant check
+        run: |
+          python3 - <<'PY'
+          f='app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt'
+          s=open(f).read()
+          a='                "pickFiles" -> {\n'
+          assert a in s
+          n=('                "hasWriteGrant" -> {\n'
+             '                    val uuid = call.argument<String>("uuid") ?: ""\n'
+             '                    result.success(contentResolver.persistedUriPermissions.any { perm ->\n'
+             '                        perm.isWritePermission && perm.uri.authority == "com.android.externalstorage.documents" &&\n'
+             '                            (try { DocumentsContract.getTreeDocumentId(perm.uri).startsWith("$uuid:") } catch (e: Exception) { false })\n'
+             '                    })\n'
+             '                }\n\n')
+          open(f,'w').write(s.replace(a,n+a,1))
+          c='app/lib/util/native/channel/android_channel.dart'
+          open(c,'a').write("\nFuture<bool> hasWriteGrantAndroid(String uuid) async {\n  try {\n    return await _methodChannel.invokeMethod<bool>('hasWriteGrant', {'uuid': uuid}) ?? false;\n  } catch (_) {\n    return false;\n  }\n}\n")
+          PY
+          grep -c hasWriteGrant app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt app/lib/util/native/channel/android_channel.dart
+      - name: Save-to-folder reset icon
+        run: |
+          python3 - <<'PY'
+          f='app/lib/pages/tabs/settings_tab.dart'
+          s=open(f).read()
+          o='''                      onPressed: () async {
+                                  if (vm.settings.destination != null) {
+                                    await ref.notifier(settingsProvider).setDestination(null);
+                                    if (defaultTargetPlatform == TargetPlatform.macOS) {
+                                      await removeExistingDestinationAccess();
+                                    }
+                                    return;
+                                  }
+
+          '''
+          assert o in s
+          s=s.replace(o,"                      onPressed: () async {\n",1)
+          a="                    label: t.settingsTab.receive.destination,\n                    child: TextButton(\n"
+          assert a in s
+          s=s.replace(a,"                    label: t.settingsTab.receive.destination,\n                    child: Row(children: [Expanded(child: TextButton(\n",1)
+          e='''child: Text(vm.settings.destination ?? t.settingsTab.receive.downloads, style: Theme.of(context).textTheme.titleMedium),
+                                ),
+                              ),
+                            ),
+          '''
+          assert e in s
+          n='''child: Text(vm.settings.destination ?? t.settingsTab.receive.downloads, style: Theme.of(context).textTheme.titleMedium),
+                                ),
+                              )),
+                              if (vm.settings.destination != null)
+                                IconButton(
+                                  icon: const Icon(Icons.restart_alt),
+                                  iconSize: 20,
+                                  visualDensity: VisualDensity.compact,
+                                  tooltip: 'Reset to default',
+                                  onPressed: () async {
+                                    await ref.notifier(settingsProvider).setDestination(null);
+                                    if (defaultTargetPlatform == TargetPlatform.macOS) {
+                                      await removeExistingDestinationAccess();
+                                    }
+                                  },
+                                ),
+                            ]),
+                            ),
+          '''
+          open(f,'w').write(s.replace(e,n,1))
+          PY
+          grep -c restart_alt app/lib/pages/tabs/settings_tab.dart
       - name: Throwaway signing key
         working-directory: app/android
         run: |

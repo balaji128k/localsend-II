@@ -15,22 +15,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Remove proprietary deps
         run: sh support/scripts/remove_proprietary_dependencies.sh
-      - name: Add in-app picker page
+      - name: Add built-in picker page
         run: |
           cat > app/lib/pages/in_app_picker_page.dart <<'DART_EOF'
           import 'dart:io';
 
           import 'package:flutter/material.dart';
-          import 'package:localsend_app/util/native/channel/android_channel.dart' as android_channel;
+          import 'package:flutter/services.dart';
           import 'package:localsend_app/provider/device_info_provider.dart';
+          import 'package:localsend_app/util/native/channel/android_channel.dart' as android_channel;
           import 'package:path/path.dart' as p;
-          import 'package:refena_flutter/refena_flutter.dart';
           import 'package:path_provider/path_provider.dart';
           import 'package:permission_handler/permission_handler.dart';
+          import 'package:refena_flutter/refena_flutter.dart';
 
           /// Built-in file/folder browser (plain dart:io, no system document picker).
           /// Returns selected absolute paths, or null if cancelled.
-          Future<List<String>?> pickWithInAppBrowser(BuildContext context, {required bool folder}) async {
+          Future<List<String>?> pickWithInAppBrowser(BuildContext context, {required bool folder, String? initialPath}) async {
             var status = await Permission.manageExternalStorage.status;
             if (!status.isGranted) {
               status = await Permission.manageExternalStorage.request(); // opens "All files access" settings
@@ -38,13 +39,14 @@ jobs:
             if (!status.isGranted && !(await Permission.storage.request()).isGranted) return null;
             if (!context.mounted) return null;
             return Navigator.of(context).push<List<String>>(
-              MaterialPageRoute(builder: (_) => InAppPickerPage(folder: folder)),
+              MaterialPageRoute(builder: (_) => InAppPickerPage(folder: folder, initialPath: initialPath)),
             );
           }
 
           class InAppPickerPage extends StatefulWidget {
             final bool folder;
-            const InAppPickerPage({required this.folder, super.key});
+            final String? initialPath;
+            const InAppPickerPage({required this.folder, this.initialPath, super.key});
 
             @override
             State<InAppPickerPage> createState() => _InAppPickerPageState();
@@ -52,11 +54,31 @@ jobs:
 
           class _InAppPickerPageState extends State<InAppPickerPage> {
             static const _root = '/storage/emulated/0';
-            Directory _dir = Directory(_root);
+            late Directory _dir;
             List<FileSystemEntity> _items = [];
             final Set<String> _selected = {};
             bool _showHidden = false;
             final Set<String> _asked = {};
+            List<String> _roots = [_root];
+            final FocusNode _fab = FocusNode(debugLabel: 'picker-confirm');
+
+            @override
+            void initState() {
+              super.initState();
+              final start = widget.initialPath;
+              _dir = Directory(start != null && Directory(start).existsSync() ? start : _root);
+              if (!_load(_dir, quiet: true)) {
+                _dir = Directory(_root);
+                _load(_dir, quiet: true);
+              }
+              _loadRoots();
+            }
+
+            @override
+            void dispose() {
+              _fab.dispose();
+              super.dispose();
+            }
 
             /// Android 9 and below: ask for write access to a USB drive / SD card once, when it is opened.
             Future<void> _maybeAskGrant(String path) async {
@@ -69,14 +91,6 @@ jobs:
                   await android_channel.pickDirectoryPathAndroid();
                 }
               } catch (_) {}
-            }
-            List<String> _roots = [_root];
-
-            @override
-            void initState() {
-              super.initState();
-              _load(_dir);
-              _loadRoots();
             }
 
             /// Finds internal storage plus SD cards / USB drives (e.g. /storage/5D59-7000).
@@ -93,10 +107,12 @@ jobs:
                   if (RegExp(r'^[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}$').hasMatch(p.basename(e.path))) roots.add(e.path);
                 }
               } catch (_) {}
-              if (mounted) setState(() => _roots = roots.toList());
+              if (!mounted) return;
+              setState(() => _roots = roots.toList());
+              if (widget.folder) _maybeAskGrant(_dir.path);
             }
 
-            void _load(Directory d) {
+            bool _load(Directory d, {bool quiet = false}) {
               try {
                 final list = d.listSync().where((e) => _showHidden || !p.basename(e.path).startsWith('.')).toList()
                   ..sort((a, b) {
@@ -109,9 +125,28 @@ jobs:
                   _items = list;
                 });
                 if (widget.folder) _maybeAskGrant(d.path);
+                return true;
               } catch (_) {
-                ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cannot open folder')));
+                if (!quiet && mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cannot open folder')));
+                }
+                return false;
               }
+            }
+
+            /// Remote / keyboard: Right (or Down on the last entry) jumps to the confirm button.
+            KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+              if (event is! KeyDownEvent || _fab.context == null) return KeyEventResult.ignored;
+              if (event.logicalKey == LogicalKeyboardKey.arrowRight) {
+                _fab.requestFocus();
+                return KeyEventResult.handled;
+              }
+              if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+                final moved = FocusManager.instance.primaryFocus?.focusInDirection(TraversalDirection.down) ?? false;
+                if (!moved) _fab.requestFocus();
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
             }
 
             @override
@@ -142,42 +177,46 @@ jobs:
                       ),
                     ],
                   ),
-                  body: ListView.builder(
-                    itemCount: _items.length + 1,
-                    itemBuilder: (_, i) {
-                      if (i == 0) {
-                        return ListTile(
-                          leading: const Icon(Icons.arrow_upward),
-                          title: Text(_dir.path, style: Theme.of(context).textTheme.bodySmall),
-                          onTap: (_roots.contains(_dir.path) || _dir.parent.path == _dir.path) ? null : () => _load(_dir.parent),
-                        );
-                      }
-                      final e = _items[i - 1];
-                      final isDir = e is Directory;
-                      if (isDir) {
-                        return ListTile(
-                          leading: const Icon(Icons.folder),
+                  body: Focus(
+                    skipTraversal: true,
+                    onKeyEvent: _onKey,
+                    child: ListView.builder(
+                      itemCount: _items.length + 1,
+                      itemBuilder: (_, i) {
+                        if (i == 0) {
+                          return ListTile(
+                            leading: const Icon(Icons.arrow_upward),
+                            title: Text(_dir.path, style: Theme.of(context).textTheme.bodySmall),
+                            onTap: (_roots.contains(_dir.path) || _dir.parent.path == _dir.path) ? null : () => _load(_dir.parent),
+                          );
+                        }
+                        final e = _items[i - 1];
+                        if (e is Directory) {
+                          return ListTile(
+                            leading: const Icon(Icons.folder),
+                            title: Text(p.basename(e.path)),
+                            onTap: () => _load(e),
+                          );
+                        }
+                        if (widget.folder) {
+                          return ListTile(
+                            enabled: false,
+                            leading: const Icon(Icons.description),
+                            title: Text(p.basename(e.path)),
+                          );
+                        }
+                        return CheckboxListTile(
+                          secondary: const Icon(Icons.description),
                           title: Text(p.basename(e.path)),
-                          onTap: () => _load(e),
+                          value: _selected.contains(e.path),
+                          onChanged: (v) => setState(() => v == true ? _selected.add(e.path) : _selected.remove(e.path)),
                         );
-                      }
-                      if (widget.folder) {
-                        return ListTile(
-                          enabled: false,
-                          leading: const Icon(Icons.description),
-                          title: Text(p.basename(e.path)),
-                        );
-                      }
-                      return CheckboxListTile(
-                        secondary: const Icon(Icons.description),
-                        title: Text(p.basename(e.path)),
-                        value: _selected.contains(e.path),
-                        onChanged: (v) => setState(() => v == true ? _selected.add(e.path) : _selected.remove(e.path)),
-                      );
-                    },
+                      },
+                    ),
                   ),
                   floatingActionButton: widget.folder
                       ? FloatingActionButton.extended(
+                          focusNode: _fab,
                           icon: const Icon(Icons.check),
                           label: const Text('Select this folder'),
                           onPressed: () => Navigator.of(context).pop([_dir.path]),
@@ -185,6 +224,7 @@ jobs:
                       : _selected.isEmpty
                           ? null
                           : FloatingActionButton.extended(
+                              focusNode: _fab,
                               icon: const Icon(Icons.check),
                               label: Text('Add ${_selected.length}'),
                               onPressed: () => Navigator.of(context).pop(_selected.toList()),
@@ -194,14 +234,49 @@ jobs:
             }
           }
           DART_EOF
-      - name: Hook picker + permission
+      - name: Apply patches (fails loudly if upstream changed)
         run: |
-          python3 - <<'PY'
-          f='app/lib/util/native/file_picker.dart'
-          s=open(f).read()
-          s=s.replace("import 'package:localsend_app/pages/apk_picker_page.dart';","import 'package:localsend_app/pages/apk_picker_page.dart';\nimport 'package:localsend_app/pages/in_app_picker_page.dart';",1)
-          a="Future<void> _pickFiles(BuildContext context, Ref ref) async {\n"
-          s=s.replace(a,a+"""  if (defaultTargetPlatform == TargetPlatform.android && !await android_channel.hasDocumentPickerAndroid()) {
+          cat > /tmp/patch.py <<'PY_EOF'
+          import sys
+
+
+          def rep(path, old, new):
+              with open(path) as f:
+                  s = f.read()
+              n = s.count(old)
+              if n != 1:
+                  first = old.strip().splitlines()[0][:90]
+                  print(f"::error::PATCH FAILED in {path}: expected 1 match, found {n} for: {first}")
+                  sys.exit(1)
+              with open(path, 'w') as f:
+                  f.write(s.replace(old, new, 1))
+
+
+          def need(path, text):
+              with open(path) as f:
+                  if text not in f.read():
+                      print(f"::error::PATCH FAILED: {path} no longer contains: {text}")
+                      sys.exit(1)
+
+
+          def append(path, text):
+              with open(path, 'a') as f:
+                  f.write(text)
+
+
+          APP = 'app/lib/'
+          KT = 'app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt'
+          MANIFEST = 'app/android/app/src/main/AndroidManifest.xml'
+          CHAN = APP + 'util/native/channel/android_channel.dart'
+          NOPICKER = "defaultTargetPlatform == TargetPlatform.android && !await android_channel.hasDocumentPickerAndroid()"
+
+          # ---------- Send tab: files / folders ----------
+          FP = APP + 'util/native/file_picker.dart'
+          need(FP, 'as android_channel;')
+          rep(FP, "import 'package:localsend_app/pages/apk_picker_page.dart';\n",
+              "import 'package:localsend_app/pages/apk_picker_page.dart';\nimport 'package:localsend_app/pages/in_app_picker_page.dart';\n")
+          rep(FP, "Future<void> _pickFiles(BuildContext context, Ref ref) async {\n",
+              "Future<void> _pickFiles(BuildContext context, Ref ref) async {\n" + """  if (%s) {
               final paths = await pickWithInAppBrowser(context, folder: false);
               if (paths != null && paths.isNotEmpty) {
                 await ref.redux(selectedSendingFilesProvider).dispatchAsync(
@@ -210,137 +285,114 @@ jobs:
               }
               return;
             }
-          """,1)
-          b="Future<void> _pickFolder(BuildContext context, Ref ref) async {\n"
-          s=s.replace(b,b+"""  if (defaultTargetPlatform == TargetPlatform.android && !await android_channel.hasDocumentPickerAndroid()) {
+          """ % NOPICKER)
+          rep(FP, "Future<void> _pickFolder(BuildContext context, Ref ref) async {\n",
+              "Future<void> _pickFolder(BuildContext context, Ref ref) async {\n" + """  if (%s) {
               final paths = await pickWithInAppBrowser(context, folder: true);
               if (paths != null && paths.isNotEmpty) {
                 await ref.redux(selectedSendingFilesProvider).dispatchAsync(AddDirectoryAction(paths.first));
               }
               return;
             }
-          """,1)
-          open(f,'w').write(s)
-          m='app/android/app/src/main/AndroidManifest.xml'
-          s=open(m).read()
-          x='<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />'
-          s=s.replace(x,'<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />\n    '+x,1)
-          open(m,'w').write(s)
-          PY
-          grep -c pickWithInAppBrowser app/lib/util/native/file_picker.dart
-          grep -c MANAGE_EXTERNAL app/android/app/src/main/AndroidManifest.xml
-      - name: Hook Save-to-folder setting
-        run: |
-          python3 - <<'PY'
-          f='app/lib/util/native/pick_directory_path.dart'
-          s=open(f).read()
-          s=s.replace("import 'package:flutter/foundation.dart';","import 'package:flutter/foundation.dart';\nimport 'package:localsend_app/pages/in_app_picker_page.dart';\nimport 'package:routerino/routerino.dart';",1)
-          a="Future<String?> pickDirectoryPath() async {\n"
-          s=s.replace(a,a+"""  if (defaultTargetPlatform == TargetPlatform.android && !await android_channel.hasDocumentPickerAndroid()) {
-              final paths = await pickWithInAppBrowser(Routerino.context, folder: true);
+          """ % NOPICKER)
+
+          # ---------- Settings "Save to folder" picker: starts at the saved folder ----------
+          PD = APP + 'util/native/pick_directory_path.dart'
+          need(PD, 'as android_channel;')
+          rep(PD, "import 'package:flutter/foundation.dart';\n",
+              "import 'package:flutter/foundation.dart';\nimport 'package:localsend_app/pages/in_app_picker_page.dart';\n"
+              "import 'package:localsend_app/provider/settings_provider.dart';\nimport 'package:routerino/routerino.dart';\n")
+          rep(PD, "Future<String?> pickDirectoryPath() async {\n",
+              "Future<String?> pickDirectoryPath() async {\n" + """  if (%s) {
+              final paths = await pickWithInAppBrowser(
+                Routerino.context,
+                folder: true,
+                initialPath: RefenaScope.defaultRef.read(settingsProvider).destination,
+              );
               return (paths == null || paths.isEmpty) ? null : paths.first;
             }
-          """,1)
-          open(f,'w').write(s)
-          PY
-          grep -c pickWithInAppBrowser app/lib/util/native/pick_directory_path.dart
-      - name: Use system picker when available
-        run: |
-          python3 - <<'PY'
-          f='app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt'
-          s=open(f).read()
-          a='                "pickFiles" -> {\n'
-          assert a in s
-          n=('                "hasDocumentPicker" -> {\n'
-             '                    val tree = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).resolveActivity(packageManager) != null\n'
-             '                    val doc = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").resolveActivity(packageManager) != null\n'
-             '                    result.success(tree && doc)\n'
-             '                }\n\n')
-          open(f,'w').write(s.replace(a,n+a,1))
-          m='app/android/app/src/main/AndroidManifest.xml'
-          s=open(m).read()
-          q='<intent><action android:name="android.intent.action.OPEN_DOCUMENT_TREE"/></intent>\n        <intent><action android:name="android.intent.action.OPEN_DOCUMENT"/><data android:mimeType="*/*"/></intent>\n    '
-          if '<queries>' in s:
-              s=s.replace('<queries>','<queries>\n        '+q,1)
+          """ % NOPICKER)
+
+          # ---------- Android manifest ----------
+          x = '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />'
+          rep(MANIFEST, x, '<uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />\n    ' + x)
+          q = ('<intent><action android:name="android.intent.action.OPEN_DOCUMENT_TREE"/></intent>\n        '
+               '<intent><action android:name="android.intent.action.OPEN_DOCUMENT"/><data android:mimeType="*/*"/></intent>\n    ')
+          with open(MANIFEST) as f:
+              has_q = '<queries>' in f.read()
+          if has_q:
+              rep(MANIFEST, '<queries>', '<queries>\n        ' + q)
           else:
-              s=s.replace('<application','<queries>\n        '+q+'</queries>\n    <application',1)
-          open(m,'w').write(s)
-          c='app/lib/util/native/channel/android_channel.dart'
-          open(c,'a').write("\nFuture<bool> hasDocumentPickerAndroid() async {\n  try {\n    return await _methodChannel.invokeMethod<bool>('hasDocumentPicker') ?? true;\n  } catch (_) {\n    return true;\n  }\n}\n")
-          PY
-          grep -c hasDocumentPicker app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt app/lib/util/native/channel/android_channel.dart
-          grep -c "OPEN_DOCUMENT_TREE" app/android/app/src/main/AndroidManifest.xml
-      - name: Android 9 USB grant (Directory access)
-        run: |
-          python3 - <<'PY'
-          f='app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt'
-          s=open(f).read()
-          a="        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)\n"
-          assert a in s
-          r=("        var intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)\n"
-             "        if (onlyPath && android.os.Build.VERSION.SDK_INT in 24..28) {\n"
-             "            val sm = getSystemService(android.content.Context.STORAGE_SERVICE) as android.os.storage.StorageManager\n"
-             "            val vol = sm.storageVolumes.firstOrNull { it.isRemovable }\n"
-             "            if (vol != null) intent = vol.createAccessIntent(null) ?: intent\n"
-             "        }\n")
-          open(f,'w').write(s.replace(a,r,1))
-          PY
-          grep -c createAccessIntent app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt
-      - name: USB write via root grant
-        run: |
-          python3 - <<'PY'
-          f='packages/localsend_isolates/lib/src/task/server/file_saver.dart'
-          s=open(f).read()
-          o1="        parentUri = 'content://com.android.externalstorage.documents/tree/${sdCardPath.sdCardId}:$uriString';\n"
-          assert o1 in s
-          n1=("        legacyUri = 'content://com.android.externalstorage.documents/tree/${sdCardPath.sdCardId}:$uriString';\n"
-              "        parentUri = 'content://com.android.externalstorage.documents/tree/${sdCardPath.sdCardId}%3A/document/${sdCardPath.sdCardId}%3A$uriString';\n")
-          s=s.replace(o1,n1,1)
-          o2="    String? parentUri;\n"
-          assert o2 in s
-          s=s.replace(o2,o2+"    String? legacyUri;\n",1)
-          o3='''      final createdFile = await android_channel.createFileAndroid(
+              rep(MANIFEST, '<application', '<queries>\n        ' + q + '</queries>\n    <application')
+
+          # ---------- Kotlin ----------
+          rep(KT, '                "pickFiles" -> {\n', '''                "hasDocumentPicker" -> {
+                              val tree = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).resolveActivity(packageManager) != null
+                              val doc = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*").resolveActivity(packageManager) != null
+                              result.success(tree && doc)
+                          }
+
+                          "hasWriteGrant" -> {
+                              val uuid = call.argument<String>("uuid") ?: ""
+                              result.success(contentResolver.persistedUriPermissions.any { perm ->
+                                  perm.isWritePermission && perm.uri.authority == "com.android.externalstorage.documents" &&
+                                      (try { DocumentsContract.getTreeDocumentId(perm.uri).startsWith("$uuid:") } catch (e: Exception) { false })
+                              })
+                          }
+
+                          "pickFiles" -> {
+          ''')
+          rep(KT, '        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)\n', '''        var intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                  if (onlyPath && android.os.Build.VERSION.SDK_INT in 24..28) {
+                      val sm = getSystemService(android.content.Context.STORAGE_SERVICE) as android.os.storage.StorageManager
+                      val vol = sm.storageVolumes.firstOrNull { it.isRemovable }
+                      if (vol != null) intent = vol.createAccessIntent(null) ?: intent
+                  }
+          ''')
+          need(KT, 'DocumentsContract')
+
+          # ---------- Dart channel helpers ----------
+          append(CHAN, """
+          Future<bool> hasDocumentPickerAndroid() async {
+            try {
+              return await _methodChannel.invokeMethod<bool>('hasDocumentPicker') ?? true;
+            } catch (_) {
+              return true;
+            }
+          }
+
+          Future<bool> hasWriteGrantAndroid(String uuid) async {
+            try {
+              return await _methodChannel.invokeMethod<bool>('hasWriteGrant', {'uuid': uuid}) ?? false;
+            } catch (_) {
+              return false;
+            }
+          }
+          """)
+
+          # ---------- Receiving to USB / SD (Android 9) ----------
+          FS = 'packages/localsend_isolates/lib/src/task/server/file_saver.dart'
+          rep(FS, """        parentUri = 'content://com.android.externalstorage.documents/tree/${sdCardPath.sdCardId}:$uriString';
+          """, """        legacyUri = 'content://com.android.externalstorage.documents/tree/${sdCardPath.sdCardId}:$uriString';
+                  parentUri = 'content://com.android.externalstorage.documents/tree/${sdCardPath.sdCardId}%3A/document/${sdCardPath.sdCardId}%3A$uriString';
+          """)
+          rep(FS, "    String? parentUri;\n", "    String? parentUri;\n    String? legacyUri;\n")
+          rep(FS, """      final createdFile = await android_channel.createFileAndroid(
                   parentUri: parentUri,
                   fileName: finalName,
                 );
-          '''
-          assert o3 in s
-          n3='''      final legacy = legacyUri;
+          """, """      final legacy = legacyUri;
                 final createdFile = await android_channel
                     .createFileAndroid(parentUri: parentUri, fileName: finalName)
                     .catchError((Object e) {
                   if (legacy == null) throw e;
                   return android_channel.createFileAndroid(parentUri: legacy, fileName: finalName);
                 });
-          '''
-          open(f,'w').write(s.replace(o3,n3,1))
-          PY
-          grep -c legacyUri packages/localsend_isolates/lib/src/task/server/file_saver.dart
-      - name: Write-grant check
-        run: |
-          python3 - <<'PY'
-          f='app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt'
-          s=open(f).read()
-          a='                "pickFiles" -> {\n'
-          assert a in s
-          n=('                "hasWriteGrant" -> {\n'
-             '                    val uuid = call.argument<String>("uuid") ?: ""\n'
-             '                    result.success(contentResolver.persistedUriPermissions.any { perm ->\n'
-             '                        perm.isWritePermission && perm.uri.authority == "com.android.externalstorage.documents" &&\n'
-             '                            (try { DocumentsContract.getTreeDocumentId(perm.uri).startsWith("$uuid:") } catch (e: Exception) { false })\n'
-             '                    })\n'
-             '                }\n\n')
-          open(f,'w').write(s.replace(a,n+a,1))
-          c='app/lib/util/native/channel/android_channel.dart'
-          open(c,'a').write("\nFuture<bool> hasWriteGrantAndroid(String uuid) async {\n  try {\n    return await _methodChannel.invokeMethod<bool>('hasWriteGrant', {'uuid': uuid}) ?? false;\n  } catch (_) {\n    return false;\n  }\n}\n")
-          PY
-          grep -c hasWriteGrant app/android/app/src/main/kotlin/org/localsend/localsend_app/MainActivity.kt app/lib/util/native/channel/android_channel.dart
-      - name: Save-to-folder reset icon
-        run: |
-          python3 - <<'PY'
-          f='app/lib/pages/tabs/settings_tab.dart'
-          s=open(f).read()
-          o='''                      onPressed: () async {
+          """)
+
+          # ---------- Settings tab: picker always opens, reset icon, scrolling path ----------
+          ST = APP + 'pages/tabs/settings_tab.dart'
+          rep(ST, """                      onPressed: () async {
                                   if (vm.settings.destination != null) {
                                     await ref.notifier(settingsProvider).setDestination(null);
                                     if (defaultTargetPlatform == TargetPlatform.macOS) {
@@ -349,19 +401,29 @@ jobs:
                                     return;
                                   }
 
-          '''
-          assert o in s
-          s=s.replace(o,"                      onPressed: () async {\n",1)
-          a="                    label: t.settingsTab.receive.destination,\n                    child: TextButton(\n"
-          assert a in s
-          s=s.replace(a,"                    label: t.settingsTab.receive.destination,\n                    child: Row(children: [Expanded(child: TextButton(\n",1)
-          e='''child: Text(vm.settings.destination ?? t.settingsTab.receive.downloads, style: Theme.of(context).textTheme.titleMedium),
+          """, "                      onPressed: () async {\n")
+          rep(ST, "                    label: t.settingsTab.receive.destination,\n                    child: TextButton(\n",
+              "                    label: t.settingsTab.receive.destination,\n                    child: Row(children: [Expanded(child: TextButton(\n")
+          rep(ST, """child: Text(vm.settings.destination ?? t.settingsTab.receive.downloads, style: Theme.of(context).textTheme.titleMedium),
                                 ),
                               ),
                             ),
-          '''
-          assert e in s
-          n='''child: Text(vm.settings.destination ?? t.settingsTab.receive.downloads, style: Theme.of(context).textTheme.titleMedium),
+          """, """child: LayoutBuilder(
+                                    builder: (context, c) => SingleChildScrollView(
+                                      scrollDirection: Axis.horizontal,
+                                      child: ConstrainedBox(
+                                        constraints: BoxConstraints(minWidth: c.maxWidth),
+                                        child: Center(
+                                          child: Text(
+                                            vm.settings.destination ?? t.settingsTab.receive.downloads,
+                                            maxLines: 1,
+                                            softWrap: false,
+                                            style: Theme.of(context).textTheme.titleMedium,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
                                 ),
                               )),
                               if (vm.settings.destination != null)
@@ -379,10 +441,27 @@ jobs:
                                 ),
                             ]),
                             ),
-          '''
-          open(f,'w').write(s.replace(e,n,1))
-          PY
-          grep -c restart_alt app/lib/pages/tabs/settings_tab.dart
+          """)
+
+          # ---------- About page: link to this fork ----------
+          AB = APP + 'pages/about/about_page.dart'
+          cb = """              TextButton(
+                          onPressed: () async {
+                            await launchUrl(Uri.parse('https://codeberg.org/localsend/localsend'), mode: LaunchMode.externalApplication);
+                          },
+                          child: const Text('Source Code (Codeberg)'),
+                        ),
+          """
+          rep(AB, cb, """              TextButton(
+                          onPressed: () async {
+                            await launchUrl(Uri.parse('https://github.com/balaji128k/localsend-II'), mode: LaunchMode.externalApplication);
+                          },
+                          child: const Text('Source Code (this fork)'),
+                        ),
+          """ + cb)
+          print("all patches applied")
+          PY_EOF
+          python3 /tmp/patch.py
       - name: Throwaway signing key
         working-directory: app/android
         run: |
